@@ -9,7 +9,7 @@ const safeText = (value: unknown, max: number) => typeof value === "string" ? va
 function validDate(value: unknown) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const date = new Date(`${value}T00:00:00Z`);
-  return Number.isNaN(date.valueOf()) || date.toISOString().slice(0, 10) !== value ? null : value;
+  return Number.isNaN(date.valueOf()) || date.toISOString().slice(0, 10) !== value || date > new Date(`${new Date().toISOString().slice(0, 10)}T23:59:59Z`) ? null : value;
 }
 
 function normalize(input: Record<string, unknown>) {
@@ -19,6 +19,8 @@ function normalize(input: Record<string, unknown>) {
   const consent = input.locationConsent === true;
   const lat = Number(input.latitude), lng = Number(input.longitude);
   const hasPoint = consent && Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+  const precision = hasPoint && ["approximate", "exact"].includes(String(input.locationPrecision)) ? input.locationPrecision as "approximate" | "exact" : null;
+  const digits = precision === "approximate" ? 2 : 5;
   return {
     violence_type: violence,
     incident_date: validDate(input.incidentDate),
@@ -30,9 +32,9 @@ function normalize(input: Record<string, unknown>) {
     preferred_assistance: preferred,
     safe_contact_method: ["phone", "sms", "email", "in-person", "none"].includes(String(input.contactMethod)) ? input.contactMethod : null,
     safe_contact_time: safeText(input.contactTime, 120),
-    region: safeText(input.region, 120), zone: safeText(input.zone, 120), woreda: safeText(input.woreda, 120), city: safeText(input.city, 120),
-    latitude: hasPoint ? lat : null, longitude: hasPoint ? lng : null,
-    location_precision: hasPoint && ["approximate", "exact"].includes(String(input.locationPrecision)) ? input.locationPrecision : null,
+    region: consent ? safeText(input.region, 120) : null, zone: consent ? safeText(input.zone, 120) : null, woreda: consent ? safeText(input.woreda, 120) : null, city: consent ? safeText(input.city, 120) : null,
+    latitude: hasPoint ? Number(lat.toFixed(digits)) : null, longitude: hasPoint ? Number(lng.toFixed(digits)) : null,
+    location_precision: precision,
     location_consent: consent, recipient_consent: input.recipientConsent === true,
     submission_consent: input.submissionConsent === true, authorized_services: services,
   };
@@ -40,6 +42,9 @@ function normalize(input: Record<string, unknown>) {
 
 export async function saveReportDraft(input: Record<string, unknown>, caseId?: string) {
   const { db, user } = await requireWorkspace("user");
+  if (typeof input.incidentDate === "string" && input.incidentDate && !validDate(input.incidentDate)) return { ok: false as const, message: "Enter a valid incident date that is not in the future." };
+  if (typeof input.incidentTime === "string" && input.incidentTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.incidentTime)) return { ok: false as const, message: "Enter a valid approximate time." };
+  if (typeof input.description === "string" && input.description.length > 10000) return { ok: false as const, message: "Description must be 10,000 characters or fewer." };
   const data = normalize(input);
   if (caseId) {
     const { data: saved, error } = await db.from("survivor_cases").update(data).eq("id", caseId).eq("reporter_id", user.id).eq("state", "draft").select("id,case_reference").maybeSingle();
@@ -53,7 +58,7 @@ export async function saveReportDraft(input: Record<string, unknown>, caseId?: s
 
 export async function finalizeReport(caseId: string) {
   const { db } = await requireWorkspace("user");
-  const { data, error } = await db.rpc("submit_tilla_case", { p_case: caseId }).maybeSingle();
+  const { data, error } = await db.rpc("submit_tilla_case", { p_case: caseId }).maybeSingle<{ case_reference: string }>();
   if (error || !data?.case_reference) return { ok: false as const, message: "The report was not submitted. Your saved draft is still available." };
   return { ok: true as const, reference: data.case_reference as string };
 }
@@ -66,8 +71,8 @@ export async function deleteReportDraft(caseId: string) {
     const { error } = await db.storage.from("survivor-case-evidence").remove(evidence.map(item => item.object_path));
     if (error) return { ok: false, message: "Evidence could not be removed; the draft was kept." };
   }
-  const { error } = await db.from("survivor_cases").delete().eq("id", caseId).eq("reporter_id", user.id).eq("state", "draft");
-  return { ok: !error, message: error ? "The draft could not be deleted." : "Draft deleted." };
+  const { data, error } = await db.rpc("delete_tilla_case_draft", { p_case: caseId });
+  return { ok: !error && data === true, message: error || data !== true ? "The draft could not be deleted." : "Draft deleted." };
 }
 
 export async function prepareEvidenceUpload(caseId: string, name: string, mediaType: string, byteSize: number) {
@@ -76,6 +81,8 @@ export async function prepareEvidenceUpload(caseId: string, name: string, mediaT
   if (!mimeTypes.includes(mediaType as typeof mimeTypes[number]) || !Number.isInteger(byteSize) || byteSize < 1 || byteSize > 10 * 1024 * 1024) return { ok: false as const, message: "File type or size is not allowed." };
   const { data: record, error: caseError } = await db.from("survivor_cases").select("id").eq("id", caseId).eq("reporter_id", user.id).eq("state", "draft").maybeSingle();
   if (caseError || !record) return { ok: false as const, message: "The draft is unavailable. Please sign in again." };
+  const { count, error: countError } = await db.from("survivor_case_evidence").select("id", { count: "exact", head: true }).eq("case_id", caseId);
+  if (countError || (count ?? 0) >= 8) return { ok: false as const, message: "This case already has the maximum of 8 evidence files." };
   const path = `${user.id}/${caseId}/${crypto.randomUUID()}-${cleanName}`;
   const { data, error } = await db.storage.from("survivor-case-evidence").createSignedUploadUrl(path, { upsert: false });
   if (error || !data?.token) return { ok: false as const, message: "Could not prepare a private upload. Your draft is saved." };

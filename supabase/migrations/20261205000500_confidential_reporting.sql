@@ -37,6 +37,10 @@ create table public.survivor_cases (
 );
 create index survivor_cases_owner_created on public.survivor_cases (reporter_id, created_at desc);
 create index survivor_cases_recipient_queue on public.survivor_cases (assigned_to, state, created_at desc);
+create function public.set_survivor_case_updated_at()
+returns trigger language plpgsql set search_path = '' as $$ begin new.updated_at := clock_timestamp(); return new; end $$;
+create trigger survivor_cases_touch_updated_at before update on public.survivor_cases
+  for each row execute function public.set_survivor_case_updated_at();
 alter table public.survivor_cases enable row level security;
 revoke all on public.survivor_cases from public, anon, authenticated;
 grant select on public.survivor_cases to authenticated;
@@ -50,7 +54,6 @@ grant update (violence_type, incident_date, incident_time, description, safety_s
   region, zone, woreda, city, latitude, longitude, location_precision, location_consent,
   recipient_consent, submission_consent, authorized_services)
   on public.survivor_cases to authenticated;
-grant delete on public.survivor_cases to authenticated;
 create policy "Survivors manage their own drafts and read their cases" on public.survivor_cases for select to authenticated
   using ((select public.tilla_can_access('user')) and reporter_id = (select auth.uid()));
 create policy "Survivors create their own drafts" on public.survivor_cases for insert to authenticated
@@ -124,9 +127,33 @@ begin
   update public.survivor_cases c set assigned_to = p_action_taker, updated_at = clock_timestamp()
   where c.id = p_case and c.state = 'submitted'
     and exists (select 1 from public.staff_access s where s.user_id = p_action_taker and s.role = 'action-taker'
-      and (select public.tilla_can_access('action-taker')));
+      and exists (select 1 from tilla_auth.membership_requests m where m.user_id = s.user_id and m.reviewed_at is not null and m.reviewed_by is not null));
   return found;
 end
+$$;
+create function public.delete_tilla_case_draft(p_case uuid)
+returns boolean language plpgsql security definer set search_path = '' as $$
+begin
+  if not (select public.tilla_can_access('user')) then return false; end if;
+  delete from public.survivor_cases c where c.id = p_case and c.reporter_id = (select auth.uid()) and c.state = 'draft';
+  return found;
+end
+$$;
+create function public.list_tilla_unassigned_cases()
+returns table(id uuid, case_reference text, authorized_services text[], submitted_at timestamptz)
+language sql stable security definer set search_path = '' as $$
+  select c.id, c.case_reference, c.authorized_services, c.submitted_at
+  from public.survivor_cases c
+  where (select public.tilla_can_access('administrator')) and c.state = 'submitted' and c.assigned_to is null
+  order by c.submitted_at asc limit 100
+$$;
+create function public.list_tilla_approved_action_takers()
+returns table(user_id uuid, organization text)
+language sql stable security definer set search_path = '' as $$
+  select s.user_id, m.organization from public.staff_access s
+  join tilla_auth.membership_requests m on m.user_id = s.user_id
+  where (select public.tilla_can_access('administrator')) and s.role = 'action-taker'
+    and m.reviewed_at is not null and m.reviewed_by is not null order by m.organization limit 100
 $$;
 create function public.submit_tilla_case(p_case uuid)
 returns table(case_reference text) language plpgsql security definer set search_path = ''
@@ -142,6 +169,10 @@ end
 $$;
 revoke all on function public.assign_tilla_case(uuid, uuid) from public, anon, authenticated;
 grant execute on function public.assign_tilla_case(uuid, uuid) to authenticated;
+revoke all on function public.delete_tilla_case_draft(uuid) from public, anon, authenticated;
+grant execute on function public.delete_tilla_case_draft(uuid) to authenticated;
+revoke all on function public.list_tilla_unassigned_cases(), public.list_tilla_approved_action_takers() from public, anon, authenticated;
+grant execute on function public.list_tilla_unassigned_cases(), public.list_tilla_approved_action_takers() to authenticated;
 revoke all on function public.submit_tilla_case(uuid) from public, anon, authenticated;
 grant execute on function public.submit_tilla_case(uuid) to authenticated;
 

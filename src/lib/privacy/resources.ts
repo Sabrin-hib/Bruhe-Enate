@@ -13,6 +13,10 @@ export function registerPrivateCleanup(cleanup: () => void) {
   return release;
 }
 
+export function disownPrivateCleanup(release: () => void) {
+  window.removeEventListener(releaseEvent, release);
+}
+
 export function ownPrivateMedia(stream: MediaStream, recorder?: MediaRecorder, discard?: () => void) {
   return registerPrivateCleanup(() => {
     try {
