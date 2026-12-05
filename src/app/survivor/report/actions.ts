@@ -1,0 +1,94 @@
+"use server";
+
+import { requireWorkspace } from "@/lib/session";
+
+const violenceTypes = ["physical", "sexual", "psychological", "domestic", "economic", "harassment", "forced-marriage", "child-marriage", "trafficking", "technology-abuse", "fgm", "other", "prefer-not-to-say"] as const;
+const assistanceTypes = ["police", "legal", "healthcare", "counselor", "social-worker", "women-protection", "child-protection"] as const;
+const mimeTypes = ["image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain", "audio/webm", "audio/ogg", "audio/mpeg", "audio/mp4", "video/mp4", "video/webm"] as const;
+const safeText = (value: unknown, max: number) => typeof value === "string" ? value.trim().slice(0, max) || null : null;
+function validDate(value: unknown) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isNaN(date.valueOf()) || date.toISOString().slice(0, 10) !== value ? null : value;
+}
+
+function normalize(input: Record<string, unknown>) {
+  const violence = typeof input.violenceType === "string" && violenceTypes.includes(input.violenceType as typeof violenceTypes[number]) ? input.violenceType : null;
+  const services = Array.isArray(input.authorizedServices) ? [...new Set(input.authorizedServices.filter((v): v is string => typeof v === "string" && assistanceTypes.includes(v as typeof assistanceTypes[number])))].slice(0, 7) : [];
+  const preferred = Array.isArray(input.preferredAssistance) ? [...new Set(input.preferredAssistance.filter((v): v is string => typeof v === "string" && assistanceTypes.includes(v as typeof assistanceTypes[number])))].slice(0, 7) : [];
+  const consent = input.locationConsent === true;
+  const lat = Number(input.latitude), lng = Number(input.longitude);
+  const hasPoint = consent && Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+  return {
+    violence_type: violence,
+    incident_date: validDate(input.incidentDate),
+    incident_time: typeof input.incidentTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(input.incidentTime) ? input.incidentTime : null,
+    description: safeText(input.description, 10000),
+    safety_situation: ["safe-now", "not-safe", "unsure"].includes(String(input.safetySituation)) ? input.safetySituation : null,
+    perpetrator_relationship: safeText(input.relationship, 200),
+    children_affected: typeof input.childrenAffected === "boolean" ? input.childrenAffected : null,
+    preferred_assistance: preferred,
+    safe_contact_method: ["phone", "sms", "email", "in-person", "none"].includes(String(input.contactMethod)) ? input.contactMethod : null,
+    safe_contact_time: safeText(input.contactTime, 120),
+    region: safeText(input.region, 120), zone: safeText(input.zone, 120), woreda: safeText(input.woreda, 120), city: safeText(input.city, 120),
+    latitude: hasPoint ? lat : null, longitude: hasPoint ? lng : null,
+    location_precision: hasPoint && ["approximate", "exact"].includes(String(input.locationPrecision)) ? input.locationPrecision : null,
+    location_consent: consent, recipient_consent: input.recipientConsent === true,
+    submission_consent: input.submissionConsent === true, authorized_services: services,
+  };
+}
+
+export async function saveReportDraft(input: Record<string, unknown>, caseId?: string) {
+  const { db, user } = await requireWorkspace("user");
+  const data = normalize(input);
+  if (caseId) {
+    const { data: saved, error } = await db.from("survivor_cases").update(data).eq("id", caseId).eq("reporter_id", user.id).eq("state", "draft").select("id,case_reference").maybeSingle();
+    if (error || !saved) return { ok: false as const, message: "The draft could not be saved. Please try again." };
+    return { ok: true as const, id: saved.id as string, reference: saved.case_reference as string };
+  }
+  const { data: saved, error } = await db.from("survivor_cases").insert({ ...data, reporter_id: user.id }).select("id,case_reference").single();
+  if (error || !saved) return { ok: false as const, message: "The draft could not be saved. Please try again." };
+  return { ok: true as const, id: saved.id as string, reference: saved.case_reference as string };
+}
+
+export async function finalizeReport(caseId: string) {
+  const { db } = await requireWorkspace("user");
+  const { data, error } = await db.rpc("submit_tilla_case", { p_case: caseId }).maybeSingle();
+  if (error || !data?.case_reference) return { ok: false as const, message: "The report was not submitted. Your saved draft is still available." };
+  return { ok: true as const, reference: data.case_reference as string };
+}
+
+export async function deleteReportDraft(caseId: string) {
+  const { db, user } = await requireWorkspace("user");
+  const { data: evidence, error: evidenceError } = await db.from("survivor_case_evidence").select("object_path").eq("case_id", caseId).eq("reporter_id", user.id);
+  if (evidenceError) return { ok: false, message: "Could not verify the draft's evidence." };
+  if (evidence?.length) {
+    const { error } = await db.storage.from("survivor-case-evidence").remove(evidence.map(item => item.object_path));
+    if (error) return { ok: false, message: "Evidence could not be removed; the draft was kept." };
+  }
+  const { error } = await db.from("survivor_cases").delete().eq("id", caseId).eq("reporter_id", user.id).eq("state", "draft");
+  return { ok: !error, message: error ? "The draft could not be deleted." : "Draft deleted." };
+}
+
+export async function prepareEvidenceUpload(caseId: string, name: string, mediaType: string, byteSize: number) {
+  const { db, user } = await requireWorkspace("user");
+  const cleanName = name.normalize("NFKD").replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "evidence";
+  if (!mimeTypes.includes(mediaType as typeof mimeTypes[number]) || !Number.isInteger(byteSize) || byteSize < 1 || byteSize > 10 * 1024 * 1024) return { ok: false as const, message: "File type or size is not allowed." };
+  const { data: record, error: caseError } = await db.from("survivor_cases").select("id").eq("id", caseId).eq("reporter_id", user.id).eq("state", "draft").maybeSingle();
+  if (caseError || !record) return { ok: false as const, message: "The draft is unavailable. Please sign in again." };
+  const path = `${user.id}/${caseId}/${crypto.randomUUID()}-${cleanName}`;
+  const { data, error } = await db.storage.from("survivor-case-evidence").createSignedUploadUrl(path, { upsert: false });
+  if (error || !data?.token) return { ok: false as const, message: "Could not prepare a private upload. Your draft is saved." };
+  return { ok: true as const, path, token: data.token };
+}
+
+export async function recordUploadedEvidence(caseId: string, path: string, name: string, mediaType: string, byteSize: number) {
+  const { db, user } = await requireWorkspace("user");
+  if (!path.startsWith(`${user.id}/${caseId}/`) || !mimeTypes.includes(mediaType as typeof mimeTypes[number]) || !Number.isInteger(byteSize) || byteSize < 1 || byteSize > 10 * 1024 * 1024) return { ok: false as const, message: "Evidence could not be attached to this case." };
+  const { error } = await db.from("survivor_case_evidence").insert({ case_id: caseId, reporter_id: user.id, object_path: path, original_name: name.slice(0, 180), media_type: mediaType, byte_size: byteSize });
+  if (error) {
+    await db.storage.from("survivor-case-evidence").remove([path]);
+    return { ok: false as const, message: "Evidence could not be registered. The draft is still available." };
+  }
+  return { ok: true as const };
+}
