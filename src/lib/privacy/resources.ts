@@ -1,7 +1,18 @@
 const releaseEvent = "tilla:release-private-resources";
 
-export function registerPrivateCleanup(cleanup: () => void) {
+export function subscribePrivateRelease(cleanup: () => void) {
   const release = () => {
+    try { cleanup(); } catch { /* Keep the privacy transition moving if one UI state fails to clear. */ }
+  };
+  window.addEventListener(releaseEvent, release, { once: true });
+  return () => window.removeEventListener(releaseEvent, release);
+}
+
+export function registerPrivateCleanup(cleanup: () => void) {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
     window.removeEventListener(releaseEvent, release);
     try {
       cleanup();

@@ -4,7 +4,8 @@ import { requireWorkspace } from "@/lib/session";
 
 const violenceTypes = ["physical", "sexual", "psychological", "domestic", "economic", "harassment", "forced-marriage", "child-marriage", "trafficking", "technology-abuse", "fgm", "other", "prefer-not-to-say"] as const;
 const assistanceTypes = ["police", "legal", "healthcare", "counselor", "social-worker", "women-protection", "child-protection"] as const;
-const mimeTypes = ["image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain", "audio/webm", "audio/ogg", "audio/mpeg", "audio/mp4", "video/mp4", "video/webm"] as const;
+const mimeTypes = ["image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain", "audio/webm", "audio/ogg", "audio/mpeg", "audio/mp3", "audio/mp4", "video/mp4", "video/webm"] as const;
+const voiceLocales = ["en", "am", "ti", "om", "aa", "so"] as const;
 const safeText = (value: unknown, max: number) => typeof value === "string" ? value.trim().slice(0, max) || null : null;
 function validDate(value: unknown) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
@@ -21,6 +22,9 @@ function normalize(input: Record<string, unknown>) {
   const hasPoint = consent && Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
   const precision = hasPoint && ["approximate", "exact"].includes(String(input.locationPrecision)) ? input.locationPrecision as "approximate" | "exact" : null;
   const digits = precision === "approximate" ? 2 : 5;
+  const transcript = safeText(input.voiceTranscript, 10000);
+  const translation = safeText(input.voiceTranslation, 10000);
+  const locale = (value: unknown) => typeof value === "string" && voiceLocales.includes(value as typeof voiceLocales[number]) ? value : null;
   return {
     violence_type: violence,
     incident_date: validDate(input.incidentDate),
@@ -37,6 +41,15 @@ function normalize(input: Record<string, unknown>) {
     location_precision: precision,
     location_consent: consent, recipient_consent: input.recipientConsent === true,
     submission_consent: input.submissionConsent === true, authorized_services: services,
+    voice_transcript: transcript,
+    voice_transcript_language: locale(input.voiceTranscriptLanguage),
+    voice_transcription_method: transcript && input.voiceTranscriptionMethod === "manual" ? "manual" : transcript && input.voiceTranscriptionMethod === "provider" ? "provider" : null,
+    voice_transcription_provider: transcript && input.voiceTranscriptionMethod === "provider" ? safeText(input.voiceTranscriptionProvider, 100) : null,
+    voice_transcript_approved_at: transcript && input.voiceTranscriptApproved === true ? new Date().toISOString() : null,
+    voice_translation: translation,
+    voice_translation_language: locale(input.voiceTranslationLanguage),
+    voice_translation_provider: translation ? safeText(input.voiceTranslationProvider, 100) : null,
+    voice_translation_approved_at: translation && input.voiceTranslationApproved === true ? new Date().toISOString() : null,
   };
 }
 
@@ -92,10 +105,10 @@ export async function prepareEvidenceUpload(caseId: string, name: string, mediaT
 export async function recordUploadedEvidence(caseId: string, path: string, name: string, mediaType: string, byteSize: number) {
   const { db, user } = await requireWorkspace("user");
   if (!path.startsWith(`${user.id}/${caseId}/`) || !mimeTypes.includes(mediaType as typeof mimeTypes[number]) || !Number.isInteger(byteSize) || byteSize < 1 || byteSize > 10 * 1024 * 1024) return { ok: false as const, message: "Evidence could not be attached to this case." };
-  const { error } = await db.from("survivor_case_evidence").insert({ case_id: caseId, reporter_id: user.id, object_path: path, original_name: name.slice(0, 180), media_type: mediaType, byte_size: byteSize });
+  const { data: row, error } = await db.from("survivor_case_evidence").insert({ case_id: caseId, reporter_id: user.id, object_path: path, original_name: name.slice(0, 180), media_type: mediaType, byte_size: byteSize }).select("id").single();
   if (error) {
     await db.storage.from("survivor-case-evidence").remove([path]);
     return { ok: false as const, message: "Evidence could not be registered. The draft is still available." };
   }
-  return { ok: true as const };
+  return { ok: true as const, id: row.id as string };
 }
